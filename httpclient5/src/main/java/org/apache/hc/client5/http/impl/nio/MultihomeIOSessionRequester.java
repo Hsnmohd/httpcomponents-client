@@ -41,6 +41,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 
 import org.apache.hc.client5.http.ConnectExceptionSupport;
 import org.apache.hc.client5.http.DnsResolver;
@@ -89,6 +92,7 @@ final class MultihomeIOSessionRequester {
     private final boolean happyEyeballsEnabled;
     private final TimeValue connectionAttemptDelay;
     private final ScheduledExecutorService staggerScheduler;
+    private final LongSupplier nanoTimeSource;
 
     MultihomeIOSessionRequester(final DnsResolver dnsResolver) {
         this(dnsResolver, false, DEFAULT_CONNECTION_ATTEMPT_DELAY);
@@ -108,6 +112,18 @@ final class MultihomeIOSessionRequester {
             final boolean happyEyeballsEnabled,
             final TimeValue connectionAttemptDelay,
             final ScheduledExecutorService staggerScheduler) {
+        this(dnsResolver, happyEyeballsEnabled, connectionAttemptDelay, staggerScheduler, null);
+    }
+
+    // Package-private: additionally allows unit tests to pin the RFC 8305 Section 5 minimum
+    // inter-attempt-spacing clock, so the choice between advancing synchronously and through
+    // the stagger scheduler does not depend on real elapsed wall-clock time.
+    MultihomeIOSessionRequester(
+            final DnsResolver dnsResolver,
+            final boolean happyEyeballsEnabled,
+            final TimeValue connectionAttemptDelay,
+            final ScheduledExecutorService staggerScheduler,
+            final LongSupplier nanoTimeSource) {
         this.dnsResolver = dnsResolver != null ? dnsResolver : SystemDefaultDnsResolver.INSTANCE;
         this.happyEyeballsEnabled = happyEyeballsEnabled;
         final TimeValue delay = connectionAttemptDelay != null ? connectionAttemptDelay : DEFAULT_CONNECTION_ATTEMPT_DELAY;
@@ -117,6 +133,7 @@ final class MultihomeIOSessionRequester {
         }
         this.connectionAttemptDelay = delay;
         this.staggerScheduler = staggerScheduler;
+        this.nanoTimeSource = nanoTimeSource != null ? nanoTimeSource : System::nanoTime;
     }
 
     private ScheduledExecutorService staggerScheduler() {
@@ -299,7 +316,7 @@ final class MultihomeIOSessionRequester {
         private final Object attachment;
         private final ComplexFuture<IOSession> future;
 
-        private final Object lock = new Object();
+        private final Lock lock = new ReentrantLock();
         private final List<Future<IOSession>> inFlight = new ArrayList<>();
         private int nextIndex;
         private int outstanding;
@@ -329,8 +346,11 @@ final class MultihomeIOSessionRequester {
         }
 
         void start() {
-            synchronized (lock) {
+            lock.lock();
+            try {
                 scheduleNextPromptlyLocked();
+            } finally {
+                lock.unlock();
             }
         }
 
@@ -352,7 +372,7 @@ final class MultihomeIOSessionRequester {
                 startNextLocked();
                 return;
             }
-            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastAttemptStartNanos);
+            final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(nanoTimeSource.getAsLong() - lastAttemptStartNanos);
             if (elapsedMs >= MIN_CONNECTION_ATTEMPT_DELAY_MS) {
                 startNextLocked();
             } else {
@@ -369,7 +389,7 @@ final class MultihomeIOSessionRequester {
             final int index = nextIndex++;
             final InetSocketAddress remoteAddress = remoteAddresses.get(index);
             outstanding++;
-            lastAttemptStartNanos = System.nanoTime();
+            lastAttemptStartNanos = nanoTimeSource.getAsLong();
 
             if (LOG.isDebugEnabled()) {
                 LOG.debug("{}:{} racing attempt {} {}->{} ({})",
@@ -412,16 +432,20 @@ final class MultihomeIOSessionRequester {
         }
 
         private void onStaggerElapsed() {
-            synchronized (lock) {
+            lock.lock();
+            try {
                 pendingStagger = null;
                 startNextLocked();
+            } finally {
+                lock.unlock();
             }
         }
 
         private void onAttemptCompleted(final InetSocketAddress remoteAddress, final IOSession session) {
             final boolean won;
             final List<Future<IOSession>> losers;
-            synchronized (lock) {
+            lock.lock();
+            try {
                 outstanding--;
                 won = !decided && !cancelled;
                 if (won) {
@@ -431,6 +455,8 @@ final class MultihomeIOSessionRequester {
                 } else {
                     losers = null;
                 }
+            } finally {
+                lock.unlock();
             }
             if (won) {
                 if (LOG.isDebugEnabled()) {
@@ -465,7 +491,8 @@ final class MultihomeIOSessionRequester {
         private void onAttemptFailed(final InetSocketAddress remoteAddress, final Exception cause) {
             boolean advance = false;
             boolean last = false;
-            synchronized (lock) {
+            lock.lock();
+            try {
                 outstanding--;
                 if (decided || cancelled) {
                     return;
@@ -483,6 +510,8 @@ final class MultihomeIOSessionRequester {
                     // but still respecting the minimum inter-attempt spacing.
                     scheduleNextPromptlyLocked();
                 }
+            } finally {
+                lock.unlock();
             }
             if (last) {
                 if (LOG.isDebugEnabled()) {
@@ -503,7 +532,8 @@ final class MultihomeIOSessionRequester {
         private void onAttemptCancelled(final InetSocketAddress remoteAddress) {
             boolean advance = false;
             boolean last = false;
-            synchronized (lock) {
+            lock.lock();
+            try {
                 outstanding--;
                 if (decided || cancelled) {
                     // Expected: either this race decided a winner and cancelled every other
@@ -520,6 +550,8 @@ final class MultihomeIOSessionRequester {
                 if (advance) {
                     scheduleNextPromptlyLocked();
                 }
+            } finally {
+                lock.unlock();
             }
             if (last) {
                 if (LOG.isDebugEnabled()) {
@@ -545,13 +577,16 @@ final class MultihomeIOSessionRequester {
         @Override
         public boolean cancel() {
             final List<Future<IOSession>> toCancel;
-            synchronized (lock) {
+            lock.lock();
+            try {
                 if (decided || cancelled) {
                     return false;
                 }
                 cancelled = true;
                 cancelPendingStaggerLocked();
                 toCancel = new ArrayList<>(inFlight);
+            } finally {
+                lock.unlock();
             }
             for (final Future<IOSession> attemptFuture : toCancel) {
                 attemptFuture.cancel(true);
