@@ -429,6 +429,10 @@ public class RequestConfig implements Cloneable {
          * Returns the maximum number of redirects to be followed. The limit on number
          * of redirects is intended to prevent infinite loops.
          * <p>
+         * A value of zero or less rejects the first redirect with
+         * {@link org.apache.hc.client5.http.RedirectException}.
+         * </p>
+         * <p>
          * Default: {@code 50}
          * </p>
          *
@@ -482,6 +486,9 @@ public class RequestConfig implements Cloneable {
         /**
          * Returns the connection lease request timeout used when requesting
          * a connection from the connection manager.
+         * <p>
+         * For pooling connection managers, a non-positive timeout means no deadline.
+         * </p>
          * <p>
          * Default: 3 minutes.
          * </p>
